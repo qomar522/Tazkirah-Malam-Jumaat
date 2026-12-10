@@ -23,7 +23,13 @@ import gfx
 W, H, FPS = gfx.W, gfx.H, gfx.FPS
 SW, SH = 464, 824                      # common source frame after crop
 HEAD, TAIL = 0.6, 0.6                  # freeze-frame handles on the talk
-OPEN_DUR, XF, CLOSE_DUR = 5.6, 0.8, 7.5
+OPEN_DUR, XF = 5.6, 0.8
+CLOSE_DUR_PLAIN, CLOSE_DUR_QUOTE = 7.5, 11.0
+AYAT = dict(clip=2, start=4.3, end=12.9, ref="SURAH AT-TAUBAH : 36",
+            meaning="\u201CSesungguhnya bilangan bulan di sisi Allah ialah dua belas bulan dalam "
+                    "ketetapan Allah semasa Dia menciptakan langit dan bumi, di antaranya *empat* "
+                    "*bulan* *haram.* Itulah agama yang lurus, maka janganlah kamu menzalimi diri "
+                    "kamu dalam bulan-bulan itu.\u201D")
 FACE = (278, 424)                      # framing target for close-ups (source px)
 
 # Edit decision list (source-clip seconds). Cuts remove over-long pauses and
@@ -165,7 +171,11 @@ class Subs:
         gold = gfx.gold_fill(lh, a.shape[1])
         goldfull = np.concatenate([gold] * len(lines) + [gold[:30]], axis=0)[: a.shape[0]]
         rgb = rgb * (1 - g[..., None]) + goldfull * g[..., None]
-        shadow = cv2.GaussianBlur(a, (0, 0), 7) * 0.85
+        P = 50
+        a = np.pad(a, P)
+        rgb = np.pad(rgb, ((P, P), (P, P), (0, 0)))
+        halo = np.clip(cv2.GaussianBlur(a, (0, 0), 16) * 1.8, 0, 0.62)
+        shadow = np.clip(halo + cv2.GaussianBlur(a, (0, 0), 3) * 0.7, 0, 0.92)
         return rgb, a, shadow
 
     def draw(self, img, t):
@@ -175,8 +185,8 @@ class Subs:
                 fo = 1 - gfx.ease(gfx.ramp(t, b - 0.12, b))
                 op = fi * fo
                 x = int(W * 0.48 - al.shape[1] / 2)
-                y = int(1470 - al.shape[0] + 14 * (1 - fi))   # bottom of block above TikTok UI
-                gfx.paste(img, np.zeros_like(rgb), sh, x + 2, y + 4, opacity=op)
+                y = int(1520 - al.shape[0] + 14 * (1 - fi))   # bottom of block above TikTok UI
+                gfx.paste(img, np.zeros_like(rgb), sh, x + 2, y + 3, opacity=op)
                 gfx.paste(img, rgb, al, x, y, opacity=op)
 
 
@@ -222,6 +232,7 @@ def frame_speaker(src, t, shots, vig, grain):
 
 
 def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
+    CLOSE_DUR = CLOSE_DUR_QUOTE if quote else CLOSE_DUR_PLAIN
     T0 = OPEN_DUR - XF
     TC = T0 + sp_dur - XF
     total = TC + CLOSE_DUR
@@ -235,6 +246,14 @@ def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
     grain = [cv2.GaussianBlur(rng.standard_normal((H, W)).astype(np.float32), (0, 0), 0.7) * 0.016
              for _ in range(8)]
     bug_rgb, bug_a = gfx.bug_layer()
+    yy = np.arange(H, dtype=np.float32)
+    top_shade = (1 - 0.55 * np.clip(1 - yy / 460, 0, 1) ** 1.6)[:, None, None]
+    ayat_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ayat_ar.txt")
+    ayat = None
+    if os.path.exists(ayat_path):
+        ayat = gfx.AyatCard(open(ayat_path, encoding="utf-8").read().strip(), AYAT["meaning"], AYAT["ref"])
+        a_t0 = src_to_speaker(segs, AYAT["clip"], AYAT["start"])
+        a_t1 = src_to_speaker(segs, AYAT["clip"], AYAT["end"])
     subs = None
     if subs_path and os.path.exists(subs_path):
         subs = Subs(json.load(open(subs_path, encoding="utf-8")), segs, T0)
@@ -259,8 +278,11 @@ def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
                                                                                b["t1"] - b["t0"])))
                     sc = scenes[b["scene"]].render(lt)
                     sp = sp * (1 - al) + sc * al
+            if ayat is not None and a_t0 <= ts < a_t1:
+                sp = ayat.render(sp, ts - a_t0, a_t1 - a_t0)
             ba = gfx.ease(gfx.ramp(t, T0 + XF + 0.4, T0 + XF + 1.3)) * (1 - gfx.ease(gfx.ramp(t, TC - 0.7, TC)))
             if ba > 0:
+                sp *= 1 - (1 - top_shade) * ba
                 gfx.paste(sp, bug_rgb, bug_a, 0, 205, opacity=0.9 * ba)
             if subs:
                 subs.draw(sp, t)
@@ -313,6 +335,8 @@ def mix(work, T0, TC, total, broll, closing_has_quote):
         A.place(buf, g(A.sfx_shimmer(seed=30 + i, base=1568), -24), T0 + b["t0"], 1)
     A.place(buf, g(A.sfx_whoosh(seed=40), -6), TC - 0.35, 1)
     id0 = 6.0 if closing_has_quote else 0.6
+    ayat_t0 = src_to_speaker(build_timeline()[0], AYAT["clip"], AYAT["start"])
+    A.place(buf, g(A.sfx_shimmer(seed=50, base=1175), -14), T0 + ayat_t0, 1)
     if closing_has_quote:
         A.place(buf, g(A.sfx_shimmer(seed=41), -10), TC + 0.4, 1)
     A.place(buf, g(A.sfx_boom(seed=42), -2), TC + id0, 1)

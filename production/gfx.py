@@ -696,31 +696,114 @@ class Closing:
         return np.clip(img * (1 - out), 0, 1)
 
 
+def rich_block(text, fnt, width, lh, align_center=True):
+    """Wrap LTR text where *word* is gold; returns (rgb, alpha) block."""
+    toks = [(w_.strip("*"), w_.startswith("*")) for w_ in text.split()]
+    space = fnt.getlength(" ")
+    lines, cur, cw = [], [], 0
+    for w_, g in toks:
+        wl = fnt.getlength(w_)
+        if cur and cw + space + wl > width:
+            lines.append((cur, cw))
+            cur, cw = [], 0
+        cw += (space if cur else 0) + wl
+        cur.append((w_, g, wl))
+    if cur:
+        lines.append((cur, cw))
+    hgt = lh * len(lines) + 20
+    m = Image.new("L", (width + 40, hgt), 0)
+    gm = Image.new("L", m.size, 0)
+    dm, dg = ImageDraw.Draw(m), ImageDraw.Draw(gm)
+    for i, (ln, lw) in enumerate(lines):
+        x = (m.size[0] - lw) / 2 if align_center else 20
+        for w_, g, wl in ln:
+            dm.text((x, 6 + i * lh), w_, font=fnt, fill=255)
+            if g:
+                dg.text((x, 6 + i * lh), w_, font=fnt, fill=255)
+            x += wl + space
+    a = np.asarray(m, np.float32) / 255
+    g = np.asarray(gm, np.float32) / 255
+    gold = np.concatenate([gold_fill(lh, a.shape[1])] * (len(lines) + 1), axis=0)[: a.shape[0]]
+    rgb = IVORY[None, None, :] * (1 - g[..., None]) + gold * g[..., None]
+    return rgb.astype(np.float32), a
+
+
 def quote_layer(text, width=860):
-    """Gold-accented quote block, centred, wrapped (Cormorant Garamond)."""
+    """Quote block for the closing card: gold quote mark + wrapped text."""
     f = font("cormorant-garamond-600.ttf", 70)
-    words = text.split()
-    lines, cur = [], ""
-    for w_ in words:
-        trial = (cur + " " + w_).strip()
-        if f.getlength(trial) > width and cur:
-            lines.append(cur)
-            cur = w_
-        else:
-            cur = trial
-    lines.append(cur)
-    lh = 86
+    rgb, a = rich_block(text, f, width, 86)
     qf = font("cormorant-garamond-700.ttf", 170)
-    hgt = lh * len(lines) + 200
-    im = Image.new("L", (width + 80, hgt), 0)
-    d = ImageDraw.Draw(im)
-    d.text(((width + 80) / 2, 40), "“", font=qf, fill=255, anchor="mt")
-    for i, ln in enumerate(lines):
-        d.text(((width + 80) / 2, 160 + i * lh), ln, font=f, fill=255, anchor="mt")
-    a = np.asarray(im, np.float32) / 255
-    rgb = np.broadcast_to(IVORY, a.shape + (3,)).copy()
-    rgb[:150] = gold_fill(150, a.shape[1])
-    return rgb, a
+    im = Image.new("L", (a.shape[1], 150), 0)
+    ImageDraw.Draw(im).text((a.shape[1] / 2, 30), "\u201C", font=qf, fill=255, anchor="mt")
+    qa = np.asarray(im, np.float32) / 255
+    return (np.concatenate([gold_fill(150, a.shape[1]), rgb], 0),
+            np.concatenate([qa, a], 0))
+
+
+class AyatCard:
+    """Full-screen Quran verse card shown over a blurred, darkened speaker shot."""
+
+    def __init__(self, arabic, meaning, ref):
+        fa = font("amiri-arabic-700.ttf", 58)
+        words = arabic.split()
+        L = lambda t: fa.getlength(t, direction="rtl", language="ar")
+        nlines = int(-(-L(arabic) // 860))
+        target = L(arabic) / nlines * 1.04
+        lines, cur = [], []
+        for w_ in words:
+            trial = " ".join(cur + [w_])
+            if cur and (L(trial) > 900 or (L(trial) > target and len(lines) < nlines - 1)):
+                lines.append(" ".join(cur))
+                cur = [w_]
+            else:
+                cur.append(w_)
+        lines.append(" ".join(cur))
+        lh = 128
+        self.ar_lines = []
+        for ln in lines:
+            im = Image.new("L", (980, lh + 40), 0)
+            ImageDraw.Draw(im).text((490, (lh + 40) / 2), ln, font=fa, fill=255, anchor="mm",
+                                    direction="rtl", language="ar")
+            self.ar_lines.append(np.asarray(im, np.float32) / 255)
+        self.lh = lh
+        self.ref = letter_sprites(ref, font("cinzel-600.ttf", 32))
+        self.mean_rgb, self.mean_a = rich_block(meaning, font("cormorant-garamond-600.ttf", 42), 820, 52)
+        self.lbl = letter_sprites("MAKSUDNYA", font("montserrat-500.ttf", 22))
+
+    def render(self, base, t, dur):
+        fade = ease(ramp(t, 0, 0.6)) * (1 - ease(ramp(t, dur - 0.6, dur)))
+        if fade <= 0:
+            return base
+        bg = cv2.GaussianBlur(cv2.resize(base, (W // 4, H // 4)), (0, 0), 6)
+        bg = cv2.resize(bg, (W, H)) * 0.22 + np.array([0.008, 0.007, 0.006], np.float32)
+        img = bg.copy()
+        n = len(self.ar_lines)
+        block = 84 + n * self.lh + 90 + self.mean_a.shape[0]
+        y = int(max(300, 790 - block / 2))
+        # frame
+        x0, x1, y0, y1 = 70, W - 70, y - 70, y + block + 40
+        for yy in (y0, y1):
+            img[yy:yy + 2, x0:x1] = img[yy:yy + 2, x0:x1] * 0.3 + GOLD * 0.7
+        for xx in (x0, x1):
+            img[y0:y1, xx:xx + 2] = img[y0:y1, xx:xx + 2] * 0.3 + GOLD * 0.7
+        for cx, cy in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
+            eight_point_star(img, cx + 1, cy + 1, 12, GOLD, alpha=1.0, thick=1.6, fill=True)
+        p = ease_out(ramp(t, 0.2, 1.0))
+        draw_tracked(img, self.ref, W / 2, y + 6 * (1 - p), 6, GOLD, opacity=p, gold=True)
+        yy = y + 84
+        for i, ln in enumerate(self.ar_lines):
+            q = ease_out(ramp(t, 0.5 + i * 0.35, 1.3 + i * 0.35))
+            if q > 0:
+                gl = cv2.GaussianBlur(ln, (0, 0), 10) * 0.35 * q
+                paste(img, np.broadcast_to(GOLD, ln.shape + (3,)), gl, int(W / 2 - 490), int(yy - 20), additive=True)
+                paste(img, np.broadcast_to(IVORY, ln.shape + (3,)), ln * q, int(W / 2 - 490), int(yy - 20 + 10 * (1 - q)))
+            yy += self.lh
+        r = ease(ramp(t, 0.9 + n * 0.35, 1.8 + n * 0.35))
+        gold_line(img, W / 2, yy + 22, 200, r, alpha=0.8)
+        eight_point_star(img, W / 2, yy + 23, 8, GOLD, alpha=r, thick=1.4)
+        draw_tracked(img, self.lbl, W / 2, yy + 42, 8, GOLD_LIGHT, opacity=r * 0.9)
+        paste(img, self.mean_rgb, self.mean_a, int(W / 2 - self.mean_a.shape[1] / 2), int(yy + 88), opacity=r)
+        return base * (1 - fade) + img * fade
 
 
 def vignette_mask(strength=0.4, h=H, w=W):
