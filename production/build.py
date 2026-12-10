@@ -19,6 +19,7 @@ from PIL import Image, ImageDraw
 
 import audio as A
 import gfx
+import gfx2
 
 W, H, FPS = gfx.W, gfx.H, gfx.FPS
 SW, SH = 464, 824                      # common source frame after crop
@@ -30,6 +31,20 @@ AYAT = dict(clip=2, start=4.3, end=12.9, ref="SURAH AT-TAUBAH : 36",
                     "ketetapan Allah semasa Dia menciptakan langit dan bumi, di antaranya *empat* "
                     "*bulan* *haram.* Itulah agama yang lurus, maka janganlah kamu menzalimi diri "
                     "kamu dalam bulan-bulan itu.\u201D")
+HOOK = dict(clip=1, start=13.70, end=18.85, words=[0.05, 0.50, 1.15])  # "apakah persediaan kita ..."
+HOOK_XF = 0.5
+# overlays, in source-clip seconds
+OVERLAYS = [
+    dict(kind="badge", clip=1, start=0.3, end=4.9, text="BULAN REJAB", sub="TAZKIRAH MALAM JUMAAT"),
+    dict(kind="months", clip=1, start=5.55, end=11.15),
+    dict(kind="badge", clip=2, start=13.0, end=19.0, text="KELEBIHAN BULAN REJAB", sub="SURAH AT-TAUBAH : 36"),
+    dict(kind="amalan", clip=3, start=3.6, end=13.75, items=[3.93, 5.81, 8.53, 11.40]),
+    dict(kind="badge", clip=4, start=2.45, end=5.7, text="INGATLAH", sub="PESANAN"),
+    dict(kind="timeline", clip=4, start=5.8, end=14.1, reveal=[6.06, 8.88, 11.33]),
+    dict(kind="badge", clip=4, start=14.2, end=23.9, text="DOA PENUTUP", sub="SEMOGA DIPERKENANKAN"),
+]
+AMALAN = ["Menjaga solat lima waktu", "Memperbanyakkan istighfar dan selawat",
+          "Membaca serta mentadabbur al-Quran", "Puasa sunat Isnin dan Khamis"]
 FACE = (278, 424)                      # framing target for close-ups (source px)
 
 # Edit decision list (source-clip seconds). Cuts remove over-long pauses and
@@ -123,77 +138,33 @@ WORD_RE = re.compile(r"\*([^*]+)\*")
 
 
 class Subs:
-    """Phrase subtitles; words wrapped in *asterisks* are highlighted in gold."""
+    """Phrase subtitles in style 2A (Poppins ExtraBold, gold keywords, pop-in)."""
 
     def __init__(self, cues, segs, t_offset):
-        self.f = gfx.font("montserrat-700.ttf", 58)
+        self.style = gfx2.SubStyle("A")
         self.items = []
         for c in cues:
             a = src_to_speaker(segs, c["clip"], c["start"])
             b = src_to_speaker(segs, c["clip"], c["end"])
             if a is None or b is None:
                 continue
-            self.items.append((a + t_offset, b + t_offset, self.layer(c["text"])))
-
-    def layer(self, text, maxw=800):
-        toks = []
-        for part in re.split(r"(\*[^*]+\*)", text):
-            gold = part.startswith("*")
-            for w in part.strip("*").split():
-                toks.append((w, gold))
-        lines, cur, cw = [], [], 0
-        space = self.f.getlength(" ")
-        for w, g in toks:
-            wl = self.f.getlength(w)
-            if cur and cw + space + wl > maxw:
-                lines.append(cur)
-                cur, cw = [], 0
-            cw += (space if cur else 0) + wl
-            cur.append((w, g, wl))
-        if cur:
-            lines.append(cur)
-        lh = 74
-        hgt = lh * len(lines) + 30
-        mask = Image.new("L", (maxw + 60, hgt), 0)
-        gmask = Image.new("L", mask.size, 0)
-        dm, dg = ImageDraw.Draw(mask), ImageDraw.Draw(gmask)
-        for i, ln in enumerate(lines):
-            tw = sum(x[2] for x in ln) + space * (len(ln) - 1)
-            x = (mask.size[0] - tw) / 2
-            for w, g, wl in ln:
-                dm.text((x, 10 + i * lh), w, font=self.f, fill=255)
-                if g:
-                    dg.text((x, 10 + i * lh), w, font=self.f, fill=255)
-                x += wl + space
-        a = np.asarray(mask, np.float32) / 255
-        g = np.asarray(gmask, np.float32) / 255
-        rgb = np.ones(a.shape + (3,), np.float32) * np.array([1.0, 0.99, 0.96], np.float32)
-        gold = gfx.gold_fill(lh, a.shape[1])
-        goldfull = np.concatenate([gold] * len(lines) + [gold[:30]], axis=0)[: a.shape[0]]
-        rgb = rgb * (1 - g[..., None]) + goldfull * g[..., None]
-        P = 50
-        a = np.pad(a, P)
-        rgb = np.pad(rgb, ((P, P), (P, P), (0, 0)))
-        halo = np.clip(cv2.GaussianBlur(a, (0, 0), 16) * 1.8, 0, 0.62)
-        shadow = np.clip(halo + cv2.GaussianBlur(a, (0, 0), 3) * 0.7, 0, 0.92)
-        return rgb, a, shadow
+            words = [(w.strip("*"), w.startswith("*")) for w in c["text"].split()]
+            self.items.append((a + t_offset, b + t_offset, self.style.render(words)))
 
     def draw(self, img, t):
-        for a, b, (rgb, al, sh) in self.items:
+        for a, b, (rgb, al) in self.items:
             if a - 0.01 <= t <= b:
-                fi = gfx.ease(gfx.ramp(t, a, a + 0.18))
-                fo = 1 - gfx.ease(gfx.ramp(t, b - 0.12, b))
-                op = fi * fo
-                x = int(W * 0.48 - al.shape[1] / 2)
-                y = int(1520 - al.shape[0] + 14 * (1 - fi))   # bottom of block above TikTok UI
-                gfx.paste(img, np.zeros_like(rgb), sh, x + 2, y + 3, opacity=op)
-                gfx.paste(img, rgb, al, x, y, opacity=op)
+                s = gfx2.back_out(gfx.ramp(t, a, a + 0.22), 1.4)
+                fo = 1 - gfx.ease(gfx.ramp(t, b - 0.10, b))
+                op = min(1.0, gfx.ramp(t, a, a + 0.12)) * fo
+                sc = 0.86 + 0.14 * s
+                gfx2.put(img, rgb, al, W * 0.48, 1585 - al.shape[0] / 2, opacity=op, scale=sc)
 
 
 # ------------------------------------------------------------- stage 2
 class SpeakerReader:
-    def __init__(self, path):
-        self.p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-f", "rawvideo",
+    def __init__(self, path, seek=0.0):
+        self.p = subprocess.Popen(["ffmpeg", "-v", "error", "-ss", f"{seek:.3f}", "-i", path, "-f", "rawvideo",
                                    "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
         self.idx, self.last = -1, None
 
@@ -231,14 +202,23 @@ def frame_speaker(src, t, shots, vig, grain):
     return img
 
 
+def timing(segs, sp_dur, quote):
+    h0 = src_to_speaker(segs, HOOK["clip"], HOOK["start"])
+    h1 = src_to_speaker(segs, HOOK["clip"], HOOK["end"])
+    HK = (h1 - h0) + 0.25                      # hook length
+    TT0 = HK - HOOK_XF                         # title start
+    T0 = TT0 + OPEN_DUR - XF                   # talk start
+    TC = T0 + sp_dur - XF                      # closing start
+    total = TC + (CLOSE_DUR_QUOTE if quote else CLOSE_DUR_PLAIN)
+    return dict(h0=h0, h1=h1, HK=HK, TT0=TT0, T0=T0, TC=TC, total=total)
+
+
 def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
-    CLOSE_DUR = CLOSE_DUR_QUOTE if quote else CLOSE_DUR_PLAIN
-    T0 = OPEN_DUR - XF
-    TC = T0 + sp_dur - XF
-    total = TC + CLOSE_DUR
+    tm = timing(segs, sp_dur, quote)
+    HK, TT0, T0, TC, total = tm["HK"], tm["TT0"], tm["T0"], tm["TC"], tm["total"]
     n_frames = int(round(total * FPS))
     title = gfx.Title(OPEN_DUR)
-    closing = gfx.Closing(CLOSE_DUR, quote=quote)
+    closing = gfx.Closing(total - TC, quote=quote)
     scenes = {"mosque": gfx.MosqueScene(dur=3.0), "lantern": gfx.LanternScene(dur=3.0),
               "sky": gfx.SkyScene(dur=3.0)}
     vig = gfx.vignette_mask(0.42)
@@ -246,6 +226,9 @@ def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
     grain = [cv2.GaussianBlur(rng.standard_normal((H, W)).astype(np.float32), (0, 0), 0.7) * 0.016
              for _ in range(8)]
     bug_rgb, bug_a = gfx.bug_layer()
+    corner = gfx2.CornerFrame()
+    hook = gfx2.Hook()
+    hook_shots = [dict(mode="close", t0=0, t1=HK)]
     yy = np.arange(H, dtype=np.float32)
     top_shade = (1 - 0.55 * np.clip(1 - yy / 460, 0, 1) ** 1.6)[:, None, None]
     ayat_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ayat_ar.txt")
@@ -254,36 +237,80 @@ def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
         ayat = gfx.AyatCard(open(ayat_path, encoding="utf-8").read().strip(), AYAT["meaning"], AYAT["ref"])
         a_t0 = src_to_speaker(segs, AYAT["clip"], AYAT["start"])
         a_t1 = src_to_speaker(segs, AYAT["clip"], AYAT["end"])
+    ovs = []
+    for o in OVERLAYS:
+        o = dict(o)
+        o["t0"] = src_to_speaker(segs, o["clip"], o["start"])
+        o["t1"] = src_to_speaker(segs, o["clip"], o["end"])
+        if o["kind"] == "badge":
+            o["obj"] = gfx2.Badge(o["text"], o.get("sub"))
+        elif o["kind"] == "months":
+            o["obj"] = gfx2.FourMonths()
+        elif o["kind"] == "amalan":
+            o["obj"] = gfx2.AmalanCard(AMALAN)
+            o["it"] = [src_to_speaker(segs, o["clip"], x) for x in o["items"]]
+        elif o["kind"] == "timeline":
+            o["obj"] = gfx2.Timeline()
+            o["rv"] = [src_to_speaker(segs, o["clip"], x) - o["t0"] for x in o["reveal"]]
+        ovs.append(o)
     subs = None
     if subs_path and os.path.exists(subs_path):
         subs = Subs(json.load(open(subs_path, encoding="utf-8")), segs, T0)
-    reader = SpeakerReader(os.path.join(work, "speaker_native.mp4"))
+    sp_path = os.path.join(work, "speaker_native.mp4")
+    hook_reader = SpeakerReader(sp_path, seek=tm["h0"])
+    reader = SpeakerReader(sp_path)
     enc = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
                             "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-c:v", "libx264",
                             "-preset", "slow", "-crf", "14", "-pix_fmt", "yuv420p",
                             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
                             out_video], stdin=subprocess.PIPE)
-    for n in range(n_frames):
+    step = int(os.environ.get("SAMPLE", "1"))
+    for n in range(0, n_frames, step):
         t = n / FPS
         frame = None
-        if t < OPEN_DUR:
-            frame = title.render(t)
-        if T0 <= t < TC + XF:
+        if t < HK:                                           # ---- cold-open hook
+            hf = frame_speaker(hook_reader.get(int(round(t * FPS))), t, hook_shots, vig, grain)
+            hook.draw(hf, t, HOOK["words"])
+            corner.draw(hf, gfx.ease(gfx.ramp(t, 0.2, 0.9)))
+            frame = hf
+        if TT0 <= t < TT0 + OPEN_DUR:                        # ---- title
+            tf = title.render(t - TT0)
+            if frame is not None:
+                a = gfx.ease(gfx.ramp(t, TT0, HK))
+                frame = frame * (1 - a) + tf * a
+            else:
+                frame = tf
+        if T0 <= t < TC + XF:                                # ---- talk
             ts = t - T0
             sp = frame_speaker(reader.get(int(round(ts * FPS))), ts, shots, vig, grain)
+            in_broll = False
             for b in broll:
                 if b["t0"] <= ts < b["t1"]:
                     lt = ts - b["t0"]
                     al = gfx.ease(gfx.ramp(lt, 0, 0.45)) * (1 - gfx.ease(gfx.ramp(lt, b["t1"] - b["t0"] - 0.45,
                                                                                b["t1"] - b["t0"])))
-                    sc = scenes[b["scene"]].render(lt)
-                    sp = sp * (1 - al) + sc * al
+                    sp = sp * (1 - al) + scenes[b["scene"]].render(lt) * al
+                    in_broll = True
             if ayat is not None and a_t0 <= ts < a_t1:
                 sp = ayat.render(sp, ts - a_t0, a_t1 - a_t0)
             ba = gfx.ease(gfx.ramp(t, T0 + XF + 0.4, T0 + XF + 1.3)) * (1 - gfx.ease(gfx.ramp(t, TC - 0.7, TC)))
             if ba > 0:
                 sp *= 1 - (1 - top_shade) * ba
                 gfx.paste(sp, bug_rgb, bug_a, 0, 205, opacity=0.9 * ba)
+                corner.draw(sp, 0.9 * ba)
+            for o in ovs:
+                if o["t0"] <= ts < o["t1"]:
+                    lt, d = ts - o["t0"], o["t1"] - o["t0"]
+                    k = o["kind"]
+                    if k == "badge":
+                        o["obj"].draw(sp, lt, d, x=60, y=300)
+                    elif k == "months":
+                        o["obj"].draw(sp, lt, d)
+                    elif k == "amalan":
+                        idx = max([i for i, x in enumerate(o["it"]) if x <= ts + 0.05] or [0])
+                        o["obj"].draw(sp, idx, ts - o["it"][idx], lt, d)
+                    elif k == "timeline":
+                        o["obj"].draw(sp, lt, d, o["rv"])
             if subs:
                 subs.draw(sp, t)
             if frame is not None:
@@ -291,51 +318,71 @@ def render(work, out_video, segs, shots, broll, sp_dur, subs_path, quote):
                 frame = frame * (1 - a) + sp * a
             else:
                 frame = sp
-        if t >= TC:
+        if t >= TC:                                          # ---- closing
             cl = closing.render(t - TC)
             if frame is not None:
                 a = gfx.ease(gfx.ramp(t, TC, TC + XF))
                 frame = frame * (1 - a) + cl * a
             else:
                 frame = cl
+        if step > 1:
+            cv2.imwrite(os.path.join(work, f"s_{n:05d}.jpg"),
+                        (np.clip(frame, 0, 1)[::2, ::2, ::-1] * 255).astype(np.uint8))
         enc.stdin.write((np.clip(frame, 0, 1) * 255 + 0.5).astype(np.uint8).tobytes())
         if n % 150 == 0:
             print(f"  frame {n}/{n_frames}", flush=True)
     enc.stdin.close()
     enc.wait()
-    return T0, TC, total
+    return tm
 
 
 # ------------------------------------------------------------- stage 3
-def mix(work, T0, TC, total, broll, closing_has_quote):
+def mix(work, tm, broll, closing_has_quote):
     from scipy.io import wavfile
+    HK, TT0, T0, TC, total = tm["HK"], tm["TT0"], tm["T0"], tm["TC"], tm["total"]
     sr, voice = wavfile.read(os.path.join(work, "voice.wav"))
     assert sr == A.SR
     voice = voice.astype(np.float64)
     n = int(total * A.SR)
     buf = np.zeros((n, 2))
     A.place(buf, voice, T0, 1.0)
+    # hook: the speaker's own line, lifted from the talk
+    i0, i1 = int(tm["h0"] * A.SR), int(tm["h1"] * A.SR)
+    hk = voice[i0:i1].copy()
+    f = int(0.03 * A.SR)
+    hk[:f] *= np.linspace(0, 1, f)[:, None]
+    hk[-int(0.25 * A.SR):] *= np.linspace(1, 0, int(0.25 * A.SR))[:, None]
+    A.place(buf, hk, 0.0, 1.0)
     vr = A.rms(voice[np.abs(voice).max(axis=1) > 0.02])
     db = lambda d: 10 ** (d / 20)
-    # music bed: present in opening/closing, very low (-26 dB) under speech
     music = A.ambient_pad(total + 1)[:n]
     t = np.arange(n) / A.SR
     speech_lvl, open_lvl = db(-26), db(-9)
-    env = np.interp(t, [0, 0.3, T0 - 0.2, T0 + 1.2, TC - 1.0, TC + 0.8, total - 2.5, total],
-                    [0, open_lvl, open_lvl, speech_lvl, speech_lvl, open_lvl, open_lvl, 0])
+    env = np.interp(t, [0, 0.4, HK - 0.4, HK + 0.2, T0 - 0.2, T0 + 1.2, TC - 1.0, TC + 0.8, total - 2.5, total],
+                    [0, speech_lvl, speech_lvl, open_lvl, open_lvl, speech_lvl, speech_lvl, open_lvl, open_lvl, 0])
     buf += music * (vr / A.rms(music)) * env[:, None]
     g = lambda x, d: x * (vr / (np.abs(x).max() + 1e-9)) * db(d)   # peak-referenced to voice rms
-    A.place(buf, g(A.sfx_riser(), -2), 0.0, 1)
-    A.place(buf, g(A.sfx_boom(), 2), 1.05, 1)
-    A.place(buf, g(A.sfx_shimmer(), -6), 1.95, 1)
-    A.place(buf, g(A.sfx_shimmer(base=1760, seed=8), -12), 3.05, 1)
+    # hook accents
+    A.place(buf, g(A.sfx_boom(seed=60), -6), 0.02, 1)
+    for i, wt in enumerate(HOOK["words"]):
+        A.place(buf, g(A.sfx_whoosh(dur=0.45, seed=61 + i), -16), wt - 0.15, 1)
+    A.place(buf, g(A.sfx_riser(seed=64), -8), HK - 1.4, 1)
+    # title
+    A.place(buf, g(A.sfx_boom(), 2), TT0 + 1.05, 1)
+    A.place(buf, g(A.sfx_shimmer(), -6), TT0 + 1.95, 1)
+    A.place(buf, g(A.sfx_shimmer(base=1760, seed=8), -12), TT0 + 3.05, 1)
     A.place(buf, g(A.sfx_whoosh(), -4), T0 - 0.35, 1)
     for i, b in enumerate(broll):
         A.place(buf, g(A.sfx_whoosh(seed=20 + i), -20), T0 + b["t0"] - 0.3, 1)
         A.place(buf, g(A.sfx_shimmer(seed=30 + i, base=1568), -24), T0 + b["t0"], 1)
+    segs = build_timeline()[0]
+    for i, o in enumerate(OVERLAYS):
+        ot = T0 + src_to_speaker(segs, o["clip"], o["start"])
+        A.place(buf, g(A.sfx_whoosh(dur=0.6, seed=70 + i), -22), ot - 0.2, 1)
+        A.place(buf, g(A.sfx_shimmer(seed=80 + i, base=1397), -26), ot + 0.1, 1)
     A.place(buf, g(A.sfx_whoosh(seed=40), -6), TC - 0.35, 1)
     id0 = 6.0 if closing_has_quote else 0.6
-    ayat_t0 = src_to_speaker(build_timeline()[0], AYAT["clip"], AYAT["start"])
+    ayat_t0 = src_to_speaker(segs, AYAT["clip"], AYAT["start"])
     A.place(buf, g(A.sfx_shimmer(seed=50, base=1175), -14), T0 + ayat_t0, 1)
     if closing_has_quote:
         A.place(buf, g(A.sfx_shimmer(seed=41), -10), TC + 0.4, 1)
@@ -373,10 +420,10 @@ def main():
     if "--skip-prep" not in sys.argv:
         prepare(src, work, segs)
     video = os.path.join(work, "video.mp4")
-    T0, TC, total = render(work, video, segs, shots, broll, sp_dur, subs_path, quote)
-    mix(work, T0, TC, total, broll, quote is not None)
+    tm = render(work, video, segs, shots, broll, sp_dur, subs_path, quote)
+    mix(work, tm, broll, quote is not None)
     finalize(work, video, out)
-    print(f"done: {out}  ({total:.2f}s)")
+    print(f"done: {out}  ({tm['total']:.2f}s)")
 
 
 if __name__ == "__main__":
